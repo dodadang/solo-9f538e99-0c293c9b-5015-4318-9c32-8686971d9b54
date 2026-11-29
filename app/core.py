@@ -23,7 +23,6 @@ import hashlib
 import json
 import logging
 import os
-import random
 import ssl
 import tempfile
 import time
@@ -35,16 +34,42 @@ from aioquic.asyncio import connect, serve
 from aioquic.quic.configuration import QuicConfiguration
 
 from .certs import generate_selfsigned_cert
+from .compact import PER_DRILL_BUDGET, CompactRecordTooLarge, CompactStore
 from .quic_parts import ALPN, DrillClientProtocol, DrillServerProtocol, norm_addr
 from .relay import UdpRelay
+from .sample import (
+    SAMPLE_SCHEME,
+    GenerationBudgetExceeded,
+    generate_range,
+    generate_sample,
+)
 
 logger = logging.getLogger("drill.core")
 
 MAX_FLOW = 1 << 26  # 64 MiB connection / stream flow-control limits
 
+#: at most this many sample bytes may be generated to serve one retrieval,
+#: including the prefix skipped while locating the requested offset
+COMPACT_GENERATION_BUDGET = 1 << 20  # 1 MiB
+
+#: largest body slice a single retrieval may return
+COMPACT_FETCH_MAX_LENGTH = 32 * 1024  # 32 KiB
+
 
 class DrillBusyError(Exception):
     pass
+
+
+class CompactGenerationLimit(Exception):
+    """A retrieval would need to generate more than the 1 MiB budget."""
+
+    def __init__(self, requested_generation: int, budget: int) -> None:
+        super().__init__(
+            f"retrieval would generate {requested_generation} bytes "
+            f"(including skipped prefix), budget is {budget}"
+        )
+        self.requested_generation = requested_generation
+        self.budget = budget
 
 
 @dataclass
@@ -57,6 +82,7 @@ class DrillParams:
     settle_ms: int = 100            # let traffic flow via B before closing path A
     seed: int | None = None         # sample file content seed (reproducible)
     overall_timeout_s: float = 30.0
+    compact: bool = False           # compact retention: metadata only, no body on disk
 
 
 class DrillSession:
@@ -72,8 +98,12 @@ class DrillSession:
 
         # upload state (server side)
         self.size = params.size
+        self.compact = bool(params.compact)
         self.file_name = f"drill-{self.drill_id}.bin"
+        # compact drills hash the streamed body in flight and never retain it;
+        # normal drills additionally buffer it so the finished file is saved.
         self.body = bytearray()
+        self.body_retained = not self.compact
         self.body_received = 0
         self.body_via = {"A": 0, "B": 0}
         self.sha = hashlib.sha256()
@@ -81,6 +111,11 @@ class DrillSession:
         self.completed = asyncio.Event()
         self.receipt_payload: dict | None = None
         self.saved_to: str | None = None
+
+        # compact retention state
+        self.registered = False
+        self.record_bytes: int | None = None
+        self.registration_error: str | None = None
 
         # packet counters, endpoints' own view
         self.server_rx = {"A": 0, "B": 0}
@@ -121,7 +156,8 @@ class DrillSession:
     # -- called by the server protocol ---------------------------------------
 
     def on_body_bytes(self, data: bytes, path: str | None) -> None:
-        self.body += data
+        if self.body_retained:
+            self.body += data
         self.sha.update(data)
         self.body_received += len(data)
         if path in self.body_via:
@@ -136,12 +172,14 @@ class DrillSession:
             self.completed.set()
 
     def build_receipt(self, server_active_path: str | None) -> bytes:
-        """Finalize the received file and build the receipt (回执) payload."""
-        os.makedirs(self.core.data_dir, exist_ok=True)
-        self.saved_to = os.path.join(self.core.data_dir, self.file_name)
-        with open(self.saved_to, "wb") as f:
-            f.write(self.body)
+        """Finalize the received file and build the receipt (回执) payload.
+
+        Normal drills save the finished file.  Compact drills never write the
+        body: once the full body is present and the SHA-256 matches the
+        client-declared digest, only the small metadata record is registered.
+        """
         digest = self.sha.hexdigest()
+        sha_match = digest == self.expected_sha256
         self.server_active_path_end = server_active_path
         self.receipt_payload = {
             "type": "receipt",
@@ -149,15 +187,56 @@ class DrillSession:
             "name": self.file_name,
             "bytes": self.body_received,
             "sha256": digest,
-            "sha256_match": digest == self.expected_sha256,
+            "sha256_match": sha_match,
             "server_active_path": server_active_path,
             "server_body_bytes_via": {
                 "path_a": self.body_via["A"],
                 "path_b": self.body_via["B"],
             },
             "server_packets_received": dict(self.server_rx),
-            "saved_to": self.saved_to,
         }
+
+        if self.compact:
+            self.receipt_payload["retention"] = "compact"
+            if not sha_match or self.body_received != self.size:
+                # 收齐正文且 SHA-256 相符才登记；否则什么都不写入数据卷
+                self.registration_error = (
+                    "compact record not registered: body incomplete or SHA-256 mismatch"
+                )
+                self.log(self.registration_error)
+                self.receipt_payload["registered"] = False
+                self.receipt_payload["registration_error"] = self.registration_error
+            else:
+                try:
+                    self.record_bytes = self.core.compact_store.register(
+                        drill_id=self.drill_id,
+                        seed=self.params.seed,
+                        size=self.size,
+                        sha256=digest,
+                        name=self.file_name,
+                        chunk_size=self.params.chunk_size,
+                        backup_cut=self.params.backup_cut,
+                        generator_scheme=SAMPLE_SCHEME,
+                        created_at=time.strftime(
+                            "%Y-%m-%dT%H:%M:%SZ", time.gmtime()
+                        ),
+                    )
+                    self.registered = True
+                except CompactRecordTooLarge as exc:
+                    self.registration_error = str(exc)
+                    self.log(f"compact registration refused: {exc}")
+                self.receipt_payload["registered"] = self.registered
+                self.receipt_payload["record_bytes"] = self.record_bytes
+                self.receipt_payload["retention_budget_bytes"] = PER_DRILL_BUDGET
+                if self.registration_error:
+                    self.receipt_payload["registration_error"] = self.registration_error
+        else:
+            os.makedirs(self.core.data_dir, exist_ok=True)
+            self.saved_to = os.path.join(self.core.data_dir, self.file_name)
+            with open(self.saved_to, "wb") as f:
+                f.write(self.body)
+            self.receipt_payload["retention"] = "file"
+            self.receipt_payload["saved_to"] = self.saved_to
         return json.dumps(self.receipt_payload).encode()
 
     # -- final report ----------------------------------------------------------
@@ -192,6 +271,14 @@ class DrillSession:
                     else False
                 ),
                 "saved_to": self.saved_to,
+            },
+            "retention": {
+                "mode": "compact" if self.compact else "file",
+                "body_stored_on_disk": not self.compact,
+                "registered": self.registered,
+                "record_bytes": self.record_bytes,
+                "per_drill_budget_bytes": PER_DRILL_BUDGET if self.compact else None,
+                "registration_error": self.registration_error,
             },
             "bytes_received_when_path_a_closed": self.bytes_when_a_closed,
             "path_a_closed": self.path_a_closed,
@@ -229,6 +316,7 @@ class DrillCore:
         self.relay_a_addr = (host, relay_a_port)
         self.relay_b_addr = (host, relay_b_port)
         self.data_dir = data_dir
+        self.compact_store = CompactStore(data_dir)
 
         self.session: DrillSession | None = None
         self.server_protocol: DrillServerProtocol | None = None
@@ -256,6 +344,42 @@ class DrillCore:
         if naddr == self.relay_b_addr:
             return "B"
         return None
+
+    # -- compact retention retrieval ------------------------------------------
+
+    def retrieve_compact_body(
+        self, drill_id: str, offset: int, length: int
+    ) -> tuple[bytes, dict, int]:
+        """Re-generate a body slice of a compact drill.
+
+        Returns ``(data, record, generated_bytes)``.  The generator replays the
+        sample from byte zero, so bytes skipped while locating ``offset`` count
+        toward the 1 MiB per-request generation cap.
+        """
+        record = self.compact_store.get(drill_id)
+        size = int(record["size"])
+        if offset < 0 or length <= 0:
+            raise ValueError("offset must be >= 0 and length > 0")
+        if offset >= size:
+            raise ValueError(
+                f"offset {offset} is outside the {size}-byte sample of drill {drill_id}"
+            )
+        if record.get("generator_scheme") != SAMPLE_SCHEME:
+            raise ValueError(
+                f"unsupported generator scheme {record.get('generator_scheme')!r}; "
+                f"this service knows {SAMPLE_SCHEME!r}"
+            )
+        try:
+            data, generated = generate_range(
+                seed=int(record["seed"]),
+                size=size,
+                offset=offset,
+                length=length,
+                budget=COMPACT_GENERATION_BUDGET,
+            )
+        except GenerationBudgetExceeded as exc:
+            raise CompactGenerationLimit(exc.requested_generation, exc.budget) from exc
+        return data, record, generated
 
     # -- lifecycle --------------------------------------------------------------
 
@@ -334,7 +458,9 @@ class DrillCore:
         session.log(f"relays reset; backup path one-way cut mode: {p.backup_cut}")
 
         if p.seed is not None:
-            data = random.Random(p.seed).randbytes(p.size)
+            # shared generator: normal and compact drills carry identical bytes
+            # for the same (seed, size), and compact bodies can be re-generated
+            data = generate_sample(p.seed, p.size)
         else:
             data = os.urandom(p.size)
         session.expected_sha256 = hashlib.sha256(data).hexdigest()
